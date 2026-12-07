@@ -956,15 +956,18 @@ void VM_cvar_set(prvm_prog_t *prog)
 	strlcpy(oldstring, var->string, sizeof(oldstring));
 	if (Cvar_IsReadOnly(&var)) goto finish;
 	Cvar_SetQuick(var, string);
+	// Pass the cvar's own copy of the value: "string" is the QC argument, usually a
+	// tempstring, and string autocvars keep the pointer they are given. Passing it
+	// left autocvar strings pointing at freed tempstring memory after the call.
 	#ifndef CONFIG_SV
 	if (prog == SVVM_prog)
 	#endif
-		VM_cvar_set_autocvar(prog, var, string);
+		VM_cvar_set_autocvar(prog, var, var->string);
 	#ifndef CONFIG_SV
 	else
 	{
-		VM_cvar_set_autocvar(CLVM_prog, var, string);
-		VM_cvar_set_autocvar(MVM_prog, var, string);
+		VM_cvar_set_autocvar(CLVM_prog, var, var->string);
+		VM_cvar_set_autocvar(MVM_prog, var, var->string);
 	}
 	#endif
 	if (var->flags & CVAR_WATCHED) watched = true;
