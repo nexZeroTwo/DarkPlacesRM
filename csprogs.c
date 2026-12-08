@@ -551,29 +551,300 @@ qboolean CL_VM_Parse_TempEntity (void)
 	return r;
 }
 
+cvar_t cl_restrict_server_commands = {CVAR_SAVE, "cl_restrict_server_commands", "1", "restrict dangerous commands sent by servers via stufftext (0 = allow all, 1 = block dangerous system/config/rcon/fs commands, 2 = strict allowlist)"};
+
+static qboolean CL_StuffCmd_IsProtectedCvar(const char *name)
+{
+	static const char *const protected_cvars[] = {
+		"cl_restrict_server_commands",
+		"log_file",
+		"log_dest_udp",
+		"rcon_password",
+		"rcon_address",
+		"rcon_secure",
+		"rcon_restricted_password",
+		"rcon_restricted_commands",
+		"sv_curl_defaulturl",
+		"cl_curl_enabled",
+		"cl_curl_maxdownloads",
+		"cl_capturevideo",
+		"cl_capturevideo_ogg",
+		"cl_capturevideo_avi",
+		"menu_progs",
+		"sv_progs",
+		"csqc_progname",
+		"csqc_progname_alt",
+		"fs_gamedir",
+		"net_http_server",
+		"net_http_server_host",
+		NULL
+	};
+	int i;
+	if (!name || !*name)
+		return true;
+	for (i = 0; protected_cvars[i]; i++)
+		if (!strcasecmp(name, protected_cvars[i]))
+			return true;
+	if (!strncasecmp(name, "rcon_", 5) || !strncasecmp(name, "sys_", 4) || !strncasecmp(name, "net_address", 11))
+		return true;
+	return false;
+}
+
+static const char *CL_StuffCmd_NextToken(const char *p, char *tok, size_t toksize)
+{
+	size_t n = 0;
+	while (*p && ISWHITESPACE(*p))
+		p++;
+	if (!*p)
+	{
+		tok[0] = '\0';
+		return p;
+	}
+	if (*p == '"')
+	{
+		p++;
+		while (*p && *p != '"')
+		{
+			if (n + 1 < toksize)
+				tok[n++] = *p;
+			p++;
+		}
+		if (*p == '"')
+			p++;
+	}
+	else
+	{
+		while (*p && !ISWHITESPACE(*p))
+		{
+			if (n + 1 < toksize)
+				tok[n++] = *p;
+			p++;
+		}
+	}
+	tok[n] = '\0';
+	return p;
+}
+
+static qboolean CL_StuffCmd_CheckSingle(const char *stmt, int mode, int depth);
+
+static qboolean CL_StuffCmd_CheckBuffer(const char *buf, int mode, int depth)
+{
+	const char *p = buf;
+	char stmt[MAX_INPUTLINE];
+	qboolean quotes;
+	size_t len;
+
+	if (depth > 4)
+		return false;
+
+	while (*p)
+	{
+		quotes = false;
+		len = 0;
+		while (*p)
+		{
+			if (*p == '"')
+				quotes = !quotes;
+			if (!quotes && (*p == ';' || *p == '\n' || *p == '\r'))
+			{
+				p++;
+				break;
+			}
+			if (!quotes && p[0] == '/' && p[1] == '/')
+			{
+				while (*p && *p != '\n' && *p != '\r')
+					p++;
+				break;
+			}
+			if (len + 1 < sizeof(stmt))
+				stmt[len++] = *p;
+			p++;
+		}
+		stmt[len] = '\0';
+		if (!CL_StuffCmd_CheckSingle(stmt, mode, depth))
+			return false;
+	}
+	return true;
+}
+
+static qboolean CL_StuffCmd_CheckSingle(const char *stmt, int mode, int depth)
+{
+	char cmd[128], arg1[256], arg2[256];
+	const char *p = stmt;
+
+	p = CL_StuffCmd_NextToken(p, cmd, sizeof(cmd));
+	if (!cmd[0])
+		return true;
+
+	// Never allow a server to change protected cvars directly by name
+	if (CL_StuffCmd_IsProtectedCvar(cmd))
+		return false;
+
+	// Check set/seta/settemp/toggle/reset targeting protected cvars
+	if (!strcasecmp(cmd, "set") || !strcasecmp(cmd, "seta") || !strcasecmp(cmd, "settemp") ||
+	    !strcasecmp(cmd, "toggle") || !strcasecmp(cmd, "reset") || !strcasecmp(cmd, "cvar_reset"))
+	{
+		CL_StuffCmd_NextToken(p, arg1, sizeof(arg1));
+		if (CL_StuffCmd_IsProtectedCvar(arg1))
+			return false;
+		return true;
+	}
+
+	if (mode >= 2)
+	{
+		// Strict allowlist mode
+		static const char *const allowed[] = {
+			"cl_cmd", "cmd", "sendcvar", "play2", "cd", "curl",
+			"cl_downloadbegin", "cl_downloadfinished", "stopdownload",
+			"setinfo", "echo", "bf", "v_cshift", "connect", "reconnect", "disconnect",
+			"menu_cmd", "menu_showteamselect", "cl_particles_reloadeffects",
+			"csqc_progcrc", "csqc_progsize", "csqc_progcrc_alt", "csqc_progsize_alt",
+			"cl_forwardspeed", "cl_backspeed", "cl_sidespeed", "cl_upspeed", "scr_printspeed",
+			"fog", "wait", "radio", NULL
+		};
+		int i;
+		for (i = 0; allowed[i]; i++)
+			if (!strcasecmp(cmd, allowed[i]))
+				return true;
+		return false;
+	}
+
+	// Mode 1 (default): block dangerous system, filesystem, config, rcon, bind, and VM commands
+	{
+		static const char *const blocked[] = {
+			"saveconfig", "writeconfig", "loadconfig", "condump",
+			"gamedir", "fs_gamedir", "fs_rescan", "quit", "shutdown", "exit",
+			"sv_cmd", "map", "changelevel", "restart", "load", "save", "kick", "ban",
+			"rcon", "sv_saveentfile", "vid_restart", "snd_restart", "menu_restart",
+			"bind", "in_bind", "unbind", "unbindall", "bindmap", "in_bindmap",
+			"prvm_edictset", "prvm_callprofile", "prvm_profile", "prvm_printfunction",
+			"prvm_breakpoint", "prvm_globalwatchpoint", "prvm_edictwatchpoint",
+			"stuffcmds", "cmdlist", "cvarlist", "packet", NULL
+		};
+		int i;
+		for (i = 0; blocked[i]; i++)
+			if (!strcasecmp(cmd, blocked[i]))
+				return false;
+	}
+
+	// Allow exec only for per-map configs under maps/
+	if (!strcasecmp(cmd, "exec"))
+	{
+		CL_StuffCmd_NextToken(p, arg1, sizeof(arg1));
+		if (strncmp(arg1, "maps/", 5) || FS_CheckNastyPath(arg1, false))
+			return false;
+		return true;
+	}
+
+	// Allow prvm_globalset only for client forcefog (used by RocketMinsta)
+	if (!strcasecmp(cmd, "prvm_globalset"))
+	{
+		p = CL_StuffCmd_NextToken(p, arg1, sizeof(arg1));
+		CL_StuffCmd_NextToken(p, arg2, sizeof(arg2));
+		if (strcasecmp(arg1, "client") || strcasecmp(arg2, "forcefog"))
+			return false;
+		return true;
+	}
+
+	// Validate embedded command strings in defer and alias
+	if (!strcasecmp(cmd, "defer"))
+	{
+		p = CL_StuffCmd_NextToken(p, arg1, sizeof(arg1)); // delay
+		CL_StuffCmd_NextToken(p, arg2, sizeof(arg2));     // command
+		return CL_StuffCmd_CheckBuffer(arg2, mode, depth + 1);
+	}
+	if (!strcasecmp(cmd, "alias"))
+	{
+		p = CL_StuffCmd_NextToken(p, arg1, sizeof(arg1)); // alias name
+		CL_StuffCmd_NextToken(p, arg2, sizeof(arg2));     // alias body
+		if (!arg2[0])
+			return true;
+		return CL_StuffCmd_CheckBuffer(arg2, mode, depth + 1);
+	}
+
+	return true;
+}
+
+static qboolean CL_FilterServerStuffText(const char *msg, char *out, size_t outsize)
+{
+	int mode = cl_restrict_server_commands.integer;
+	const char *p = msg;
+	char stmt[MAX_INPUTLINE];
+	qboolean quotes, kept_any = false;
+	size_t len;
+
+	if (mode <= 0)
+	{
+		strlcpy(out, msg, outsize);
+		return true;
+	}
+
+	out[0] = '\0';
+	while (*p)
+	{
+		quotes = false;
+		len = 0;
+		while (*p)
+		{
+			if (*p == '"')
+				quotes = !quotes;
+			if (!quotes && (*p == ';' || *p == '\n' || *p == '\r'))
+			{
+				p++;
+				break;
+			}
+			if (!quotes && p[0] == '/' && p[1] == '/')
+			{
+				while (*p && *p != '\n' && *p != '\r')
+					p++;
+				break;
+			}
+			if (len + 1 < sizeof(stmt))
+				stmt[len++] = *p;
+			p++;
+		}
+		stmt[len] = '\0';
+
+		if (!CL_StuffCmd_CheckSingle(stmt, mode, 0))
+		{
+			Con_DPrintf("Blocked restricted server command: %s\n", stmt);
+			continue;
+		}
+		if (len > 0)
+		{
+			strlcat(out, stmt, outsize);
+			strlcat(out, "\n", outsize);
+			kept_any = true;
+		}
+	}
+	return kept_any;
+}
+
 void CL_VM_Parse_StuffCmd (const char *msg)
 {
 	prvm_prog_t *prog = CLVM_prog;
 	int restorevm_tempstringsbuf_cursize;
-	if(msg[0] == 'c')
-	if(msg[1] == 's')
-	if(msg[2] == 'q')
-	if(msg[3] == 'c')
+	char filtered[MAX_INPUTLINE];
+
+	if (!strncmp(msg, "csqc_progcrc ", 13) ||
+	    !strncmp(msg, "csqc_progsize ", 14) ||
+	    !strncmp(msg, "csqc_progcrc_alt ", 17) ||
+	    !strncmp(msg, "csqc_progsize_alt ", 18))
 	{
 		// if this is setting a csqc variable, deprotect csqc_progcrc
 		// temporarily so that it can be set by the cvar command,
 		// and then reprotect it afterwards
 		int crcflags = csqc_progcrc.flags;
-		int sizeflags = csqc_progcrc.flags;
+		int sizeflags = csqc_progsize.flags;
 		csqc_progcrc.flags &= ~CVAR_READONLY;
 		csqc_progsize.flags &= ~CVAR_READONLY;
-        csqc_progcrc_alt.flags &= ~CVAR_READONLY;
-        csqc_progsize_alt.flags &= ~CVAR_READONLY;
+		csqc_progcrc_alt.flags &= ~CVAR_READONLY;
+		csqc_progsize_alt.flags &= ~CVAR_READONLY;
 		Cmd_ExecuteString (msg, src_command, true);
 		csqc_progcrc.flags = crcflags;
 		csqc_progsize.flags = sizeflags;
-        csqc_progcrc_alt.flags = crcflags;
-        csqc_progsize_alt.flags = sizeflags;
+		csqc_progcrc_alt.flags = crcflags;
+		csqc_progsize_alt.flags = sizeflags;
 		return;
 	}
 
@@ -604,7 +875,8 @@ void CL_VM_Parse_StuffCmd (const char *msg)
 				l = sizeof(buf) - 1;
 			strlcpy(buf, p, l + 1); // strlcpy needs a + 1 as it includes the newline!
 
-			Cmd_ExecuteString(buf, src_command, true);
+			if(!strncmp(buf, "curl ", 5))
+				Cmd_ExecuteString(buf, src_command, true);
 
 			p += l;
 			if(*p == '\n')
@@ -615,6 +887,10 @@ void CL_VM_Parse_StuffCmd (const char *msg)
 		Cmd_ExecuteString("curl --clear_autodownload", src_command, true); // don't inhibit CSQC loading
 		return;
 	}
+
+	if (!CL_FilterServerStuffText(msg, filtered, sizeof(filtered)))
+		return;
+	msg = filtered;
 
 	if(!cl.csqc_loaded)
 	{

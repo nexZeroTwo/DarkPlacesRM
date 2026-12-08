@@ -1096,21 +1096,27 @@ qboolean FS_AddPack(const char *pakfile, qboolean *already_loaded, qboolean keep
 	char fullpath[MAX_OSPATH];
 	int index;
 	searchpath_t *search;
+	qboolean result;
 
 	if(already_loaded)
 		*already_loaded = false;
+
+	if (fs_mutex) Thread_LockMutex(fs_mutex);
 
 	// then find the real name...
 	search = FS_FindFile(pakfile, &index, true);
 	if(!search || search->pack)
 	{
+		if (fs_mutex) Thread_UnlockMutex(fs_mutex);
 		Con_Printf("could not find pak \"%s\"\n", pakfile);
 		return false;
 	}
 
 	dpsnprintf(fullpath, sizeof(fullpath), "%s%s", search->filename, pakfile);
 
-	return FS_AddPack_Fullpath(fullpath, pakfile, already_loaded, keep_plain_dirs);
+	result = FS_AddPack_Fullpath(fullpath, pakfile, already_loaded, keep_plain_dirs);
+	if (fs_mutex) Thread_UnlockMutex(fs_mutex);
+	return result;
 }
 
 
@@ -1334,6 +1340,7 @@ void FS_Rescan (void)
 	char gamedirbuf[MAX_INPUTLINE];
 	char vabuf[1024];
 
+	if (fs_mutex) Thread_LockMutex(fs_mutex);
 	if (fs_searchpaths)
 		reset = true;
 	FS_ClearSearchPath();
@@ -1379,6 +1386,7 @@ void FS_Rescan (void)
 
 	// add back the selfpack as new first item
 	FS_AddSelfPack();
+	if (fs_mutex) Thread_UnlockMutex(fs_mutex);
 
 	// set the default screenshot name to either the mod name or the
 	// gamemode screenshot name

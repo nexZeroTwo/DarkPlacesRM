@@ -13,8 +13,15 @@ static struct MHD_Daemon *mhd_daemon;
 
 static ssize_t Net_HttpServer_FileReadCallback(void *cls, uint64_t pos, char *buf, size_t max) {
 	qfile_t *file = cls;
-	FS_Seek(file, pos, SEEK_SET);
-	return FS_Read(file, buf, max);
+	fs_offset_t got;
+	if (FS_Seek(file, (fs_offset_t)pos, SEEK_SET) < 0)
+		return MHD_CONTENT_READER_END_WITH_ERROR;
+	got = FS_Read(file, buf, max);
+	if (got < 0)
+		return MHD_CONTENT_READER_END_WITH_ERROR;
+	if (got == 0)
+		return MHD_CONTENT_READER_END_OF_STREAM;
+	return (ssize_t)got;
 }
 
 static void Net_HttpServer_FileFreeCallback(void *cls) {
@@ -96,7 +103,10 @@ void Net_HttpServerStart(void)
 	for (i = 0; i < 3; i++) {
 		net_http_server_port = sv_netport.integer + i;
 		mhd_daemon = MHD_start_daemon(MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_POLL, net_http_server_port, NULL, NULL,
-		                              Net_HttpServer_Request, NULL, MHD_OPTION_END);
+		                              Net_HttpServer_Request, NULL,
+		                              MHD_OPTION_CONNECTION_LIMIT, (unsigned int)64,
+		                              MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)15,
+		                              MHD_OPTION_END);
 		if (mhd_daemon) {
 			Con_Printf("libmicrohttpd thread started on port %i\n", (int)net_http_server_port);
 			break;
@@ -110,7 +120,7 @@ const char *Net_HttpServerUrl(void) {
 #ifdef USE_LIBMICROHTTPD
 	if (mhd_daemon) {
 		Cvar_LockThreadMutex();
-		dpsnprintf(net_http_server_url_data, 64, "http://%s:%i/", net_http_server_host.string, net_http_server_port);
+		dpsnprintf(net_http_server_url_data, sizeof(net_http_server_url_data), "http://%s:%i/", net_http_server_host.string, net_http_server_port);
 		Cvar_UnlockThreadMutex();
 		return net_http_server_url_data;
 	}
