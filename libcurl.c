@@ -1065,6 +1065,13 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 
 			name = fn; // make it point back
 
+			if(FS_CheckNastyPath(fn, false))
+			{
+				Con_Printf("Curl_Begin: nasty download path \"%s\" rejected\n", fn);
+				if (curl_mutex) Thread_UnlockMutex(curl_mutex);
+				return false;
+			}
+
 			// already downloading the file?
 			{
 				downloadinfo *existingdownloadinfo = Curl_Find(fn);
@@ -1127,14 +1134,15 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 		}
 		// if we get here, we actually want to download... so first verify the
 		// URL scheme (so one can't read local files using file://)
-		#ifndef CONFIG_SV
 		if(strncmp(URL, "http://", 7) && strncmp(URL, "ftp://", 6) && strncmp(URL, "https://", 8))
 		{
+			#ifndef CONFIG_SV
 			if (loadtype == LOADTYPE_PAK && !strncmp(URL, "udp:/", 5) && cls.state == ca_connected && !cls.demoplayback)
 			{
 				forceudp = true;
 			}
 			else
+			#endif
 			{
 				if (curl_mutex) Thread_UnlockMutex(curl_mutex);
 				if (strchr(URL, '/'))
@@ -1143,7 +1151,6 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 				return false;
 			}
 		}
-		#endif
 		if(forthismap)
 			++numdownloads_added;
 		di = (downloadinfo *) Z_Malloc(sizeof(*di));

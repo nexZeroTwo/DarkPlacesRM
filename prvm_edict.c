@@ -2666,6 +2666,17 @@ fail:
 
 	PRVM_FindOffsets(prog);
 
+	// Prevent 32-bit address overflow in OP_ADDRESS / OP_GLOBALADDRESS.
+	if (prog->entityfields > 0)
+	{
+		int max_safe_edicts = (0x7FFFFFFF - prog->numglobals) / prog->entityfields;
+		if (prog->limit_edicts > max_safe_edicts)
+		{
+			Con_Printf("PRVM_Prog_Load: reducing maximum entity count to %d to avoid address overflow in %s\n", max_safe_edicts, prog->name);
+			prog->limit_edicts = max_safe_edicts;
+		}
+	}
+
 	prog->init_cmd(prog);
 
 	// init mempools

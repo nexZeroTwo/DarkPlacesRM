@@ -46,7 +46,13 @@ static void Net_File_Server_Session_Finish(struct download_session *session)
 
 static qboolean Net_File_Server_Session_Start(struct download_session *session)
 {
-	const char *ext = FS_FileExtension(session->name);
+	const char *ext;
+	if (FS_CheckNastyPath(session->name, false))
+	{
+		Con_Printf("Net_File_Server_Session_Start: nasty filename (%s), aborted\n", session->name);
+		return false;
+	}
+	ext = FS_FileExtension(session->name);
 	if (
 			strcasecmp(ext, "pk3") &&
 			strcasecmp(ext, "pak") &&
@@ -62,8 +68,8 @@ static qboolean Net_File_Server_Session_Start(struct download_session *session)
 	session->file = FS_OpenVirtualFile(session->name, false);
 	if (!session->file)
 	{
-		char dlcache_name[strlen(session->name) + 9];
-		sprintf(dlcache_name, "dlcache/%s", session->name);
+		char dlcache_name[NET_FILE_NAME_SIZE + 9];
+		dpsnprintf(dlcache_name, sizeof(dlcache_name), "dlcache/%s", session->name);
 		session->file = FS_OpenVirtualFile(dlcache_name, false);
 	}
 	if (!session->file)
@@ -76,8 +82,11 @@ static qboolean Net_File_Server_Session_Start(struct download_session *session)
 
 static void Net_File_Server_Session_Remove(int num)
 {
+	if (num < 0 || num >= sessions_count)
+		return;
 	Net_File_Server_Session_Finish(&sessions[num]);
-	memmove(&sessions[num], &sessions[num + 1], sizeof(struct download_session) * (sessions_count - num));
+	if (num < sessions_count - 1)
+		memmove(&sessions[num], &sessions[num + 1], sizeof(struct download_session) * (sessions_count - num - 1));
 	sessions_count--;
 }
 
@@ -89,9 +98,11 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 	char answer[NET_FILE_CHUNK_SIZE + 32];
 	int i;
 	static unsigned char id_static;
+	if (len < 1)
+		return;
 	if (packet[0] == 'R') //request file
 	{
-		if (len > NET_FILE_NAME_SIZE) return;
+		if (len < 2 || len > NET_FILE_NAME_SIZE) return;
 		for (i = 0; i < sessions_count; i++)
 		{
 			if (!LHNETADDRESS_Compare(&sessions[i].peeraddress, peeraddress))
@@ -141,8 +152,8 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 	}
 	else if (packet[0] == 'C') // request chunk
 	{
-		unsigned char id = packet[1];
-		long int file_pos;
+		unsigned char id;
+		fs_offset_t file_pos;
 		unsigned int chunk_pos;
 		int chunk_size;
 		if (len != 6)
@@ -150,6 +161,7 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 			Con_Printf("Net_File_Server_Packet: wrong packet size\n");
 			return;
 		}
+		id = packet[1];
 		for (i = 0; i < sessions_count; i++)
 		{
 			if (!LHNETADDRESS_Compare(&sessions[i].peeraddress, peeraddress) && sessions[i].id == id)
@@ -164,9 +176,9 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 			Con_Printf("Net_File_Server_Packet: session not found\n");
 			return;
 		}
-		chunk_pos = (packet[2] << 24) + (packet[3] << 16) + (packet[4] << 8) + packet[5];
-		file_pos = chunk_pos * NET_FILE_CHUNK_SIZE;
-		if (file_pos > FS_FileSize(session->file))
+		chunk_pos = ((unsigned int)packet[2] << 24) | ((unsigned int)packet[3] << 16) | ((unsigned int)packet[4] << 8) | (unsigned int)packet[5];
+		file_pos = (fs_offset_t)chunk_pos * NET_FILE_CHUNK_SIZE;
+		if (file_pos < 0 || file_pos > FS_FileSize(session->file))
 		{
 			Con_Printf("Net_File_Server_Packet: wrong chunk position\n");
 			return;
@@ -187,6 +199,8 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 	}
 	else if (packet[0] == 'E') // session end
 	{
+		if (len < 2)
+			return;
 		for (i = 0; i < sessions_count; i++)
 		{
 			if (!LHNETADDRESS_Compare(&sessions[i].peeraddress, peeraddress))
@@ -198,16 +212,15 @@ static void Net_File_Server_Packet_Process(lhnetsocket_t *mysocket, lhnetaddress
 		}
 		if (session && session->id == packet[1])
 		{
-			Net_File_Server_Session_Finish(session);
 			Net_File_Server_Session_Remove(sn);
+			session = NULL;
 		}
 	}
-	if (session) session->time = Sys_DirtyTime() + 2;
-	for (i = 0; i < sessions_count; i++)
+	if (session) session->time = realtime + 2;
+	for (i = sessions_count - 1; i >= 0; i--)
 	{
 		if (sessions[i].time < realtime)
 		{
-			Net_File_Server_Session_Finish(&sessions[i]);
 			Net_File_Server_Session_Remove(i);
 		}
 	}
@@ -225,12 +238,19 @@ static int Net_File_Server_Thread(void *data)
 			Thread_UnlockMutex(net_file_server_mutex);
 			break;
 		}
-		while (net_file_server_buffer_length > 0)
+		while (net_file_server_buffer_length >= (int)sizeof(header))
 		{
+			int entry_len;
 			memcpy(&header, net_file_server_buffer, sizeof(header));
+			entry_len = (int)sizeof(header) + header.length;
+			if (header.length > sizeof(packet) || entry_len > net_file_server_buffer_length)
+			{
+				net_file_server_buffer_length = 0;
+				break;
+			}
 			memcpy(packet, net_file_server_buffer + sizeof(header), header.length);
-			memmove(net_file_server_buffer, net_file_server_buffer + sizeof(header) + header.length, net_file_server_buffer_length - sizeof(header) - header.length);
-			net_file_server_buffer_length -= (sizeof(header) + header.length);
+			memmove(net_file_server_buffer, net_file_server_buffer + entry_len, net_file_server_buffer_length - entry_len);
+			net_file_server_buffer_length -= entry_len;
 			Thread_UnlockMutex(net_file_server_mutex);
 			Net_File_Server_Packet_Process(header.mysocket, &header.peeraddress, packet, header.length);
 			Thread_LockMutex(net_file_server_mutex);
@@ -243,6 +263,8 @@ static int Net_File_Server_Thread(void *data)
 
 void Net_File_Server_Packet(client_t *client, unsigned char *packet, int len)
 {
+	if (len < 1 || len > NET_FILE_NAME_SIZE)
+		return;
 	net_file_server_terminate_time = realtime + 2;
 	if (!sessions)
 	{
@@ -277,7 +299,6 @@ void Net_File_Server_Packet(client_t *client, unsigned char *packet, int len)
 
 void Net_File_Server_Shutdown(void)
 {
-	int i;
 	if (net_file_server_thread)
 	{
 		Thread_LockMutex(net_file_server_mutex);
@@ -293,9 +314,9 @@ void Net_File_Server_Shutdown(void)
 	}
 	if (sessions)
 	{
-		for (i = 0; i < sessions_count; i++)
+		while (sessions_count > 0)
 		{
-			Net_File_Server_Session_Remove(i);
+			Net_File_Server_Session_Remove(sessions_count - 1);
 		}
 		Z_Free(sessions);
 		sessions = NULL;
