@@ -2029,7 +2029,9 @@ static void PRVM_LoadLNO( prvm_prog_t *prog, const char *progname ) {
 <Spike>    SafeWrite (h, &numstatements, sizeof(int));
 <Spike>    SafeWrite (h, statement_linenums, numstatements*sizeof(int));
 */
-	if ((unsigned int)filesize < (6 + prog->progs_numstatements) * sizeof(int))
+	if (filesize < 0 || prog->progs_numstatements < 0 ||
+		(size_t)prog->progs_numstatements > (SIZE_MAX / sizeof(int) - 6) ||
+		(size_t)filesize < (6 + (size_t)prog->progs_numstatements) * sizeof(int))
 	{
 		Mem_Free(lno);
 		return;
@@ -2043,14 +2045,15 @@ static void PRVM_LoadLNO( prvm_prog_t *prog, const char *progname ) {
 		(unsigned int)LittleLong( header[ 4 ] ) == (unsigned int)prog->progs_numfielddefs &&
 		(unsigned int)LittleLong( header[ 5 ] ) == (unsigned int)prog->progs_numstatements )
 	{
-		prog->statement_linenums = (int *)Mem_Alloc(prog->progs_mempool, prog->progs_numstatements * sizeof( int ) );
-		memcpy( prog->statement_linenums, header + 6, prog->progs_numstatements * sizeof( int ) );
+		prog->statement_linenums = (int *)Mem_Alloc(prog->progs_mempool, (size_t)prog->progs_numstatements * sizeof( int ) );
+		memcpy( prog->statement_linenums, header + 6, (size_t)prog->progs_numstatements * sizeof( int ) );
 
 		/* gmqcc suports columnums */
-		if ((unsigned int)filesize > ((6 + 2 * prog->progs_numstatements) * sizeof( int )))
+		if ((size_t)prog->progs_numstatements <= (SIZE_MAX / sizeof(int) - 6) / 2 &&
+			(size_t)filesize >= (6 + 2 * (size_t)prog->progs_numstatements) * sizeof( int ))
 		{
-			prog->statement_columnnums = (int *)Mem_Alloc(prog->progs_mempool, prog->progs_numstatements * sizeof( int ) );
-			memcpy( prog->statement_columnnums, header + 6 + prog->progs_numstatements, prog->progs_numstatements * sizeof( int ) );
+			prog->statement_columnnums = (int *)Mem_Alloc(prog->progs_mempool, (size_t)prog->progs_numstatements * sizeof( int ) );
+			memcpy( prog->statement_columnnums, header + 6 + prog->progs_numstatements, (size_t)prog->progs_numstatements * sizeof( int ) );
 		}
 	}
 	Mem_Free( lno );
@@ -2061,10 +2064,23 @@ static void PRVM_LoadLNO( prvm_prog_t *prog, const char *progname ) {
 PRVM_LoadProgs
 ===============
 */
+static qboolean PRVM_CheckSection(fs_offset_t filesize, int ofs, int count, size_t elemsize)
+{
+	if (filesize < 0 || ofs < 0 || count < 0)
+		return false;
+	if (count == 0)
+		return (fs_offset_t)ofs <= filesize;
+	if (ofs < (int)sizeof(dprograms_t) || (fs_offset_t)ofs > filesize)
+		return false;
+	if ((size_t)count > (size_t)(filesize - ofs) / elemsize)
+		return false;
+	return true;
+}
+
 static void PRVM_UpdateBreakpoints(prvm_prog_t *prog);
 void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * data, fs_offset_t size, int numrequiredfunc, const char **required_func, int numrequiredfields, prvm_required_field_t *required_field, int numrequiredglobals, prvm_required_field_t *required_global)
 {
-	int i;
+	int i, j;
 	dprograms_t *dprograms;
 	dstatement_t *instatements;
 	ddef_t *infielddefs;
@@ -2073,6 +2089,7 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 	int *inglobals;
 	dfunction_t *infunctions;
 	char *instrings;
+	int ofs_statements, ofs_globaldefs, ofs_fielddefs, ofs_functions, ofs_strings, ofs_globals;
 	fs_offset_t filesize;
 	int requiredglobalspace;
 	opcode_t op;
@@ -2105,7 +2122,6 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 		dprograms = (dprograms_t *)FS_LoadFile (filename, prog->progs_mempool, false, &filesize);
 	if (dprograms == NULL || filesize < (fs_offset_t)sizeof(dprograms_t))
 		Host_Error(prog, "PRVM_LoadProgs: couldn't load %s for %s", filename, prog->name);
-	// TODO bounds check header fields (e.g. numstatements), they must never go behind end of file
 
 	prog->profiletime = Sys_DirtyTime();
 	prog->starttime = realtime;
@@ -2118,24 +2134,55 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 
 	prog->filecrc = CRC_Block((unsigned char *)dprograms, filesize);
 
-// byte swap the header
+// byte swap and validate the header
 	prog->progs_version = LittleLong(dprograms->version);
 	prog->progs_crc = LittleLong(dprograms->crc);
 	if (prog->progs_version != PROG_VERSION)
 		Host_Error(prog, "%s: %s has wrong version number (%i should be %i)", prog->name, filename, prog->progs_version, PROG_VERSION);
-	instatements = (dstatement_t *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_statements));
+	ofs_statements = LittleLong(dprograms->ofs_statements);
 	prog->progs_numstatements = LittleLong(dprograms->numstatements);
-	inglobaldefs = (ddef_t *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_globaldefs));
+	ofs_globaldefs = LittleLong(dprograms->ofs_globaldefs);
 	prog->progs_numglobaldefs = LittleLong(dprograms->numglobaldefs);
-	infielddefs = (ddef_t *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_fielddefs));
+	ofs_fielddefs = LittleLong(dprograms->ofs_fielddefs);
 	prog->progs_numfielddefs = LittleLong(dprograms->numfielddefs);
-	infunctions = (dfunction_t *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_functions));
+	ofs_functions = LittleLong(dprograms->ofs_functions);
 	prog->progs_numfunctions = LittleLong(dprograms->numfunctions);
-	instrings = (char *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_strings));
+	ofs_strings = LittleLong(dprograms->ofs_strings);
 	prog->progs_numstrings = LittleLong(dprograms->numstrings);
-	inglobals = (int *)((unsigned char *)dprograms + LittleLong(dprograms->ofs_globals));
+	ofs_globals = LittleLong(dprograms->ofs_globals);
 	prog->progs_numglobals = LittleLong(dprograms->numglobals);
 	prog->progs_entityfields = LittleLong(dprograms->entityfields);
+
+	if (!PRVM_CheckSection(filesize, ofs_statements, prog->progs_numstatements, sizeof(dstatement_t)))
+		Host_Error(prog, "%s: %s statements section out of file bounds", prog->name, filename);
+	if (!PRVM_CheckSection(filesize, ofs_globaldefs, prog->progs_numglobaldefs, sizeof(ddef_t)))
+		Host_Error(prog, "%s: %s globaldefs section out of file bounds", prog->name, filename);
+	if (!PRVM_CheckSection(filesize, ofs_fielddefs, prog->progs_numfielddefs, sizeof(ddef_t)))
+		Host_Error(prog, "%s: %s fielddefs section out of file bounds", prog->name, filename);
+	if (!PRVM_CheckSection(filesize, ofs_functions, prog->progs_numfunctions, sizeof(dfunction_t)))
+		Host_Error(prog, "%s: %s functions section out of file bounds", prog->name, filename);
+	if (!PRVM_CheckSection(filesize, ofs_strings, prog->progs_numstrings, 1))
+		Host_Error(prog, "%s: %s strings section out of file bounds", prog->name, filename);
+	if (!PRVM_CheckSection(filesize, ofs_globals, prog->progs_numglobals, sizeof(int)))
+		Host_Error(prog, "%s: %s globals section out of file bounds", prog->name, filename);
+
+	if (prog->progs_numstatements < 1 || prog->progs_numfunctions < 1 || prog->progs_numstrings < 1)
+		Host_Error(prog, "%s: %s has empty required section", prog->name, filename);
+	if (prog->progs_numglobals < RESERVED_OFS)
+		Host_Error(prog, "%s: %s has too few globals (%i < %i)", prog->name, filename, prog->progs_numglobals, RESERVED_OFS);
+	if (prog->progs_entityfields < 0 || prog->progs_entityfields > 0x100000)
+		Host_Error(prog, "%s: %s has invalid entityfields count (%i)", prog->name, filename, prog->progs_entityfields);
+	if (prog->progs_numglobals > INT_MAX - requiredglobalspace - 2 ||
+		prog->progs_numglobaldefs > INT_MAX - numrequiredglobals ||
+		prog->progs_numfielddefs > INT_MAX - numrequiredfields)
+		Host_Error(prog, "%s: %s section counts overflow VM limits", prog->name, filename);
+
+	instatements = (dstatement_t *)((unsigned char *)dprograms + ofs_statements);
+	inglobaldefs = (ddef_t *)((unsigned char *)dprograms + ofs_globaldefs);
+	infielddefs = (ddef_t *)((unsigned char *)dprograms + ofs_fielddefs);
+	infunctions = (dfunction_t *)((unsigned char *)dprograms + ofs_functions);
+	instrings = (char *)((unsigned char *)dprograms + ofs_strings);
+	inglobals = (int *)((unsigned char *)dprograms + ofs_globals);
 
 	prog->numstatements = prog->progs_numstatements;
 	prog->numglobaldefs = prog->progs_numglobaldefs;
@@ -2145,10 +2192,9 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 	prog->numglobals = prog->progs_numglobals;
 	prog->entityfields = prog->progs_entityfields;
 
-	if (LittleLong(dprograms->ofs_strings) + prog->progs_numstrings > (int)filesize)
-		Host_Error(prog, "%s: %s strings go past end of file", prog->name, filename);
-	prog->strings = (char *)Mem_Alloc(prog->progs_mempool, prog->progs_numstrings);
-	memcpy(prog->strings, instrings, prog->progs_numstrings);
+	prog->strings = (char *)Mem_Alloc(prog->progs_mempool, (size_t)prog->progs_numstrings + 1);
+	memcpy(prog->strings, instrings, (size_t)prog->progs_numstrings);
+	prog->strings[prog->progs_numstrings] = '\0';
 	prog->stringssize = prog->progs_numstrings;
 
 	prog->numknownstrings = 0;
@@ -2176,6 +2222,7 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 
 	for (i = 0;i < prog->progs_numfunctions;i++)
 	{
+		int parmtotal = 0;
 		prog->functions[i].first_statement = LittleLong(infunctions[i].first_statement);
 		prog->functions[i].parm_start = LittleLong(infunctions[i].parm_start);
 		prog->functions[i].s_name = LittleLong(infunctions[i].s_name);
@@ -2183,18 +2230,43 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 		prog->functions[i].numparms = LittleLong(infunctions[i].numparms);
 		prog->functions[i].locals = LittleLong(infunctions[i].locals);
 		memcpy(prog->functions[i].parm_size, infunctions[i].parm_size, sizeof(infunctions[i].parm_size));
-		if(prog->functions[i].first_statement >= prog->numstatements)
+		if (prog->functions[i].first_statement >= prog->numstatements || prog->functions[i].first_statement == INT_MIN)
 			Host_Error(prog, "PRVM_LoadProgs: out of bounds function statement (function %d) in %s", i, prog->name);
-		// TODO bounds check parm_start, s_name, s_file, numparms, locals, parm_size
+		if (prog->functions[i].s_name < 0 || prog->functions[i].s_name >= prog->stringssize)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds function name string (function %d) in %s", i, prog->name);
+		if (prog->functions[i].s_file < 0 || prog->functions[i].s_file >= prog->stringssize)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds function file string (function %d) in %s", i, prog->name);
+		if (prog->functions[i].first_statement >= 0)
+		{
+			if (prog->functions[i].numparms < 0 || prog->functions[i].numparms > MAX_PARMS)
+				Host_Error(prog, "PRVM_LoadProgs: invalid numparms %d (function %d) in %s", prog->functions[i].numparms, i, prog->name);
+			if (prog->functions[i].locals < 0 || prog->functions[i].locals > PRVM_LOCALSTACK_SIZE)
+				Host_Error(prog, "PRVM_LoadProgs: invalid locals %d (function %d) in %s", prog->functions[i].locals, i, prog->name);
+			if (prog->functions[i].parm_start < 0 || prog->functions[i].parm_start > prog->progs_numglobals - prog->functions[i].locals)
+				Host_Error(prog, "PRVM_LoadProgs: out of bounds parm_start/locals (function %d) in %s", i, prog->name);
+			for (j = 0; j < prog->functions[i].numparms; j++)
+			{
+				if (prog->functions[i].parm_size[j] > 3)
+					Host_Error(prog, "PRVM_LoadProgs: invalid parm_size %u (function %d, parm %d) in %s", (unsigned int)prog->functions[i].parm_size[j], i, j, prog->name);
+				parmtotal += prog->functions[i].parm_size[j];
+			}
+			if (prog->functions[i].parm_start > prog->progs_numglobals - parmtotal)
+				Host_Error(prog, "PRVM_LoadProgs: out of bounds parm_size total (function %d) in %s", i, prog->name);
+		}
 	}
 
 	// copy the globaldefs to the new globaldefs list
 	for (i=0 ; i<prog->numglobaldefs ; i++)
 	{
+		int slots;
 		prog->globaldefs[i].type = LittleShort(inglobaldefs[i].type);
 		prog->globaldefs[i].ofs = LittleShort(inglobaldefs[i].ofs);
 		prog->globaldefs[i].s_name = LittleLong(inglobaldefs[i].s_name);
-		// TODO bounds check ofs, s_name
+		if (prog->globaldefs[i].s_name < 0 || prog->globaldefs[i].s_name >= prog->stringssize)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds globaldef name string (globaldef %d) in %s", i, prog->name);
+		slots = ((prog->globaldefs[i].type & ~DEF_SAVEGLOBAL) == ev_vector) ? 3 : 1;
+		if ((int)prog->globaldefs[i].ofs > prog->progs_numglobals - slots)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds globaldef offset %u (globaldef %d) in %s", (unsigned int)prog->globaldefs[i].ofs, i, prog->name);
 	}
 
 	// append the required globals
@@ -2213,12 +2285,17 @@ void PRVM_Prog_Load(prvm_prog_t *prog, const char * filename, unsigned char * da
 	// copy the progs fields to the new fields list
 	for (i = 0;i < prog->numfielddefs;i++)
 	{
+		int slots;
 		prog->fielddefs[i].type = LittleShort(infielddefs[i].type);
 		if (prog->fielddefs[i].type & DEF_SAVEGLOBAL)
 			Host_Error(prog, "PRVM_LoadProgs: prog->fielddefs[i].type & DEF_SAVEGLOBAL in %s", prog->name);
 		prog->fielddefs[i].ofs = LittleShort(infielddefs[i].ofs);
 		prog->fielddefs[i].s_name = LittleLong(infielddefs[i].s_name);
-		// TODO bounds check ofs, s_name
+		if (prog->fielddefs[i].s_name < 0 || prog->fielddefs[i].s_name >= prog->stringssize)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds fielddef name string (fielddef %d) in %s", i, prog->name);
+		slots = ((prog->fielddefs[i].type & ~DEF_SAVEGLOBAL) == ev_vector) ? 3 : 1;
+		if (prog->progs_entityfields < slots || (int)prog->fielddefs[i].ofs > prog->progs_entityfields - slots)
+			Host_Error(prog, "PRVM_LoadProgs: out of bounds fielddef offset %u (fielddef %d) in %s", (unsigned int)prog->fielddefs[i].ofs, i, prog->name);
 	}
 
 	// append the required fields

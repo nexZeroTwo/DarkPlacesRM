@@ -713,7 +713,7 @@
 					// negative first_statement values are built in functions
 					int builtinnumber = -enterfunc->first_statement;
 					prog->xfunction->builtinsprofile++;
-					if (builtinnumber < prog->numbuiltins && prog->builtins[builtinnumber])
+					if (builtinnumber > 0 && builtinnumber < prog->numbuiltins && prog->builtins[builtinnumber])
 					{
 						prog->builtins[builtinnumber](prog);
 #ifdef PRVMTIMEPROFILING 

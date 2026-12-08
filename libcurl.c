@@ -18,6 +18,8 @@ static cvar_t cl_curl_enabled = {CVAR_SAVE, "cl_curl_enabled","1", "whether clie
 static cvar_t cl_curl_useragent = {0, "cl_curl_useragent","1", "send the User-Agent string (note: turning this off may break stuff)"};
 static cvar_t cl_curl_useragent_append = {0, "cl_curl_useragent_append","", "a string to append to the User-Agent string (useful for name and version number of your mod)"};
 static cvar_t cl_curl_connecttimeout = {CVAR_SAVE, "cl_curl_connecttimeout", "5", "Connection timeout for curl"};
+static cvar_t cl_curl_ssl_verify = {CVAR_SAVE, "cl_curl_ssl_verify", "1", "verify TLS certificates and hostnames for HTTPS downloads"};
+static cvar_t cl_curl_udp_fallback = {CVAR_SAVE, "cl_curl_udp_fallback", "1", "allow falling back to UDP package downloads when HTTP/FTP fails or libcurl is unavailable (requires cl_curl_enabled 1)"};
 
 /*
 =================================================================
@@ -70,6 +72,7 @@ typedef enum
 	CINIT(POSTFIELDSIZE, LONG, 60),
 	CINIT(SSL_VERIFYPEER, LONG, 64),
 	CINIT(CONNECTTIMEOUT, LONG, 78),
+	CINIT(SSL_VERIFYHOST, LONG, 81),
 	CINIT(PRIVATE, OBJECTPOINT, 103),
 	CINIT(PROTOCOLS, LONG, 181),
 	CINIT(REDIR_PROTOCOLS, LONG, 182)
@@ -590,13 +593,28 @@ static void Curl_EndDownload(downloadinfo *di, CurlStatus status, CURLcode error
 	char content_type[64];
 	qboolean ok = false;
 	#ifndef CONFIG_SV
-	if(di->udp == CURL_UDP_NONE && di->loadtype == LOADTYPE_PAK && (status == CURL_DOWNLOAD_FAILED || status == CURL_DOWNLOAD_SERVERERROR) && cls.state == ca_connected && !cls.demoplayback)
+	if(cl_curl_enabled.integer && cl_curl_udp_fallback.integer && di->udp == CURL_UDP_NONE && di->loadtype == LOADTYPE_PAK && (status == CURL_DOWNLOAD_FAILED || status == CURL_DOWNLOAD_SERVERERROR) && cls.state == ca_connected && !cls.demoplayback)
 	{
-		if(!strncmp(di->url, "http://", 7) || !strncmp(di->url, "ftp://", 6) || !strncmp(di->url, "https://", 8))
+		// Only fall back to UDP for cleartext HTTP/FTP transfers, never downgrade HTTPS
+		if(!strncmp(di->url, "http://", 7) || !strncmp(di->url, "ftp://", 6))
 		{
+			if(di->curle)
+			{
+				qcurl_multi_remove_handle(curlm, di->curle);
+				qcurl_easy_cleanup(di->curle);
+				di->curle = NULL;
+				if(di->slist)
+				{
+					qcurl_slist_free_all(di->slist);
+					di->slist = NULL;
+				}
+			}
 			di->udp = CURL_UDP_QUEUED;
-			FS_Close(di->stream);
-			di->stream = NULL;
+			if(di->stream)
+			{
+				FS_Close(di->stream);
+				di->stream = NULL;
+			}
 			Con_Printf("curl downloading for %s failed, requesting udp downloading...\n", di->filename);
 			return;
 		}
@@ -764,10 +782,12 @@ static void CheckPendingDownloads(void)
 		{
 			if(!di->started)
 			{
+				if(!cl_curl_enabled.integer)
+					continue;
 				#ifndef CONFIG_SV
-				if(!curl_dll || !cl_curl_enabled.integer)
+				if(!curl_dll)
 				{
-					if(di->loadtype == LOADTYPE_PAK)
+					if(cl_curl_udp_fallback.integer && di->loadtype == LOADTYPE_PAK)
 					{
 						di->started = true;
 						di->udp = CURL_UDP_QUEUED;
@@ -842,7 +862,8 @@ static void CheckPendingDownloads(void)
 					qcurl_easy_setopt(di->curle, CURLOPT_PRIVATE, (void *) di);
 					qcurl_easy_setopt(di->curle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FTP);
 					qcurl_easy_setopt(di->curle, CURLOPT_CONNECTTIMEOUT, (long) cl_curl_connecttimeout.integer);
-					qcurl_easy_setopt(di->curle, CURLOPT_SSL_VERIFYPEER, (long) 0);
+					qcurl_easy_setopt(di->curle, CURLOPT_SSL_VERIFYPEER, (long) (cl_curl_ssl_verify.integer ? 1 : 0));
+					qcurl_easy_setopt(di->curle, CURLOPT_SSL_VERIFYHOST, (long) (cl_curl_ssl_verify.integer ? 2 : 0));
 					if(qcurl_easy_setopt(di->curle, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FTP) != CURLE_OK)
 					{
 						Con_Printf("^1WARNING:^7 for security reasons, please upgrade to libcurl 7.19.4 or above. In a later version of DarkPlaces, HTTP redirect support will be disabled for this libcurl version.\n");
@@ -974,13 +995,18 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 		if(loadtype != LOADTYPE_NONE)
 			Sys_Error("Curl_Begin: loadtype and buffer are both set");
 
-	if((!curl_dll || !cl_curl_enabled.integer)
+	if(!cl_curl_enabled.integer)
+	{
+		Con_Printf("Curl_Begin: client download support not enabled. Set cl_curl_enabled to 1 to enable.\n");
+		return false;
+	}
+	if(!curl_dll
 			#ifndef CONFIG_SV
-			&& loadtype != LOADTYPE_PAK
+			&& !(cl_curl_udp_fallback.integer && loadtype == LOADTYPE_PAK)
 			#endif
 	)
 	{
-		Con_Printf("Curl_Begin: %s\n", (curl_dll ? "libcurl support not enabled. Set cl_curl_enabled to 1 to enable." : "libcurl DLL not found."));
+		Con_Printf("Curl_Begin: libcurl DLL not found.\n");
 		return false;
 	}
 	else
@@ -1137,7 +1163,7 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 		if(strncmp(URL, "http://", 7) && strncmp(URL, "ftp://", 6) && strncmp(URL, "https://", 8))
 		{
 			#ifndef CONFIG_SV
-			if (loadtype == LOADTYPE_PAK && !strncmp(URL, "udp:/", 5) && cls.state == ca_connected && !cls.demoplayback)
+			if (cl_curl_udp_fallback.integer && loadtype == LOADTYPE_PAK && !strncmp(URL, "udp:/", 5) && cls.state == ca_connected && !cls.demoplayback)
 			{
 				forceudp = true;
 			}
@@ -1202,7 +1228,7 @@ static qboolean Curl_Begin(const char *URL, const char *extraheaders, double max
 			di->postbuf = NULL;
 			di->postbufsize = 0;
 		}
-		di->udp = ((curl_dll && cl_curl_enabled.integer && !forceudp) ? CURL_UDP_NONE : CURL_UDP_QUEUED);
+		di->udp = ((curl_dll && !forceudp) ? CURL_UDP_NONE : CURL_UDP_QUEUED);
 
 		downloads = di;
 		if (curl_mutex) Thread_UnlockMutex(curl_mutex);
@@ -1238,43 +1264,51 @@ void Curl_Run(void)
 
 	noclear = FALSE;
 	#ifndef CONFIG_SV
-	for (di = downloads; di; di = di->next)
+	if(!cl_curl_enabled.integer)
 	{
-		if (di->udp == CURL_UDP_NONE) continue;
-		if (di->udp == CURL_UDP_DOWNLOADING)
-		{
-			if (!Net_File_Client_Active()) //finished
-			{
-				if (Net_File_Client_Success())
-					Curl_EndDownload(di, CURL_DOWNLOAD_SUCCESS, CURLE_OK, NULL);
-				else
-					Curl_EndDownload(di, CURL_DOWNLOAD_FAILED, CURLE_OK, NULL);
-
-				break;
-			}
-		}
+		if(Net_File_Client_Active())
+			Net_File_Client_Stop();
 	}
-	if (!Net_File_Client_Active())
+	else
 	{
 		for (di = downloads; di; di = di->next)
 		{
-			if (di->udp == CURL_UDP_QUEUED)
+			if (di->udp == CURL_UDP_NONE) continue;
+			if (di->udp == CURL_UDP_DOWNLOADING)
 			{
-				if (Net_File_Client_Download_Start(di->filename))
+				if (!Net_File_Client_Active()) //finished
 				{
-					di->udp = CURL_UDP_DOWNLOADING;
-					Net_File_Client_Frame();
+					if (Net_File_Client_Success())
+						Curl_EndDownload(di, CURL_DOWNLOAD_SUCCESS, CURLE_OK, NULL);
+					else
+						Curl_EndDownload(di, CURL_DOWNLOAD_FAILED, CURLE_OK, NULL);
+
+					break;
 				}
-				else
-				{
-					Curl_EndDownload(di, CURL_DOWNLOAD_FAILED, CURLE_OK, NULL);
-				}
-				break;
 			}
 		}
+		if (!Net_File_Client_Active())
+		{
+			for (di = downloads; di; di = di->next)
+			{
+				if (di->udp == CURL_UDP_QUEUED)
+				{
+					if (cl_curl_udp_fallback.integer && Net_File_Client_Download_Start(di->filename))
+					{
+						di->udp = CURL_UDP_DOWNLOADING;
+						Net_File_Client_Frame();
+					}
+					else
+					{
+						Curl_EndDownload(di, CURL_DOWNLOAD_FAILED, CURLE_OK, NULL);
+					}
+					break;
+				}
+			}
+		}
+		else
+			Net_File_Client_Frame();
 	}
-	else
-		Net_File_Client_Frame();
 	#endif
 	if (curl_mutex) Thread_LockMutex(curl_mutex);
 
@@ -1697,6 +1731,8 @@ void Curl_Init_Commands(void)
 	Cvar_RegisterVariable (&cl_curl_useragent);
 	Cvar_RegisterVariable (&cl_curl_useragent_append);
 	Cvar_RegisterVariable (&cl_curl_connecttimeout);
+	Cvar_RegisterVariable (&cl_curl_ssl_verify);
+	Cvar_RegisterVariable (&cl_curl_udp_fallback);
 	Cmd_AddCommand ("curl", Curl_Curl_f, "download data from an URL and add to search path");
 	//Cmd_AddCommand ("curlcat", Curl_CurlCat_f, "display data from an URL (debugging command)");
 }

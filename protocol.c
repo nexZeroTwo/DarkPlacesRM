@@ -3054,10 +3054,17 @@ void EntityStateQW_ReadPlayerUpdate(void)
 	int playerflags;
 	int bits;
 	entity_state_t *s;
-	// look up the entity
-	entity_t *ent = cl.entities + enumber;
+	entity_t *ent;
 	vec3_t viewangles;
 	vec3_t velocity;
+
+	if (cl_message.badread || slot < 0 || slot >= cl.maxclients || enumber < 1 || enumber >= MAX_EDICTS)
+		Host_Error(NULL, "EntityStateQW_ReadPlayerUpdate: invalid player slot %i", slot);
+	if (enumber >= cl.max_entities)
+		CL_ExpandEntities(enumber);
+
+	// look up the entity
+	ent = cl.entities + enumber;
 
 	// slide the current state into the previous
 	ent->state_previous = ent->state_current;

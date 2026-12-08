@@ -552,6 +552,13 @@ static qboolean QW_CL_CheckOrDownloadFile(const char *filename)
 	qfile_t *file;
 	char vabuf[1024];
 
+	// reject nasty paths before touching filesystem or sending download request
+	if (!filename || !filename[0] || FS_CheckNastyPath(filename, false))
+	{
+		Con_Printf("QW_CL_CheckOrDownloadFile: nasty download path \"%s\" rejected\n", filename ? filename : "");
+		return true;
+	}
+
 	// see if the file already exists
 	file = FS_OpenVirtualFile(filename, true);
 	if (file)
@@ -770,6 +777,9 @@ static void QW_CL_ParseDownload(void)
 	int size = (signed short)MSG_ReadShort(&cl_message);
 	int percent = MSG_ReadByte(&cl_message);
 
+	if (cl_message.badread)
+		Host_Error(NULL, "CL_ParseServerMessage: corrupt download message");
+
 	//Con_Printf("download %i %i%% (%i/%i)\n", size, percent, cls.qw_downloadmemorycursize, cls.qw_downloadmemorymaxsize);
 
 	// skip the download fragment if playing a demo
@@ -787,15 +797,31 @@ static void QW_CL_ParseDownload(void)
 		return;
 	}
 
-	if (cl_message.readcount + (unsigned short)size > cl_message.cursize)
+	if (size < 0 || cl_message.readcount + size > cl_message.cursize)
 		Host_Error(NULL, "corrupt download message\n");
+
+	if (!cls.qw_downloadname[0] || FS_CheckNastyPath(cls.qw_downloadname, false))
+		Host_Error(NULL, "CL_ParseServerMessage: unexpected or nasty QW download\n");
+
+	// cap total QW download size (256 MiB) and guard against integer overflow
+	if (cls.qw_downloadmemorycursize < 0 || size > (256 * 1024 * 1024) - cls.qw_downloadmemorycursize)
+		Host_Error(NULL, "CL_ParseServerMessage: QW download too large\n");
 
 	// make sure the buffer is big enough to include this new fragment
 	if (!cls.qw_downloadmemory || cls.qw_downloadmemorymaxsize < cls.qw_downloadmemorycursize + size)
 	{
 		unsigned char *old;
+		if (cls.qw_downloadmemorymaxsize <= 0)
+			cls.qw_downloadmemorymaxsize = 1024 * 1024;
 		while (cls.qw_downloadmemorymaxsize < cls.qw_downloadmemorycursize + size)
+		{
+			if (cls.qw_downloadmemorymaxsize > (256 * 1024 * 1024) / 2)
+			{
+				cls.qw_downloadmemorymaxsize = cls.qw_downloadmemorycursize + size;
+				break;
+			}
 			cls.qw_downloadmemorymaxsize *= 2;
+		}
 		old = cls.qw_downloadmemory;
 		cls.qw_downloadmemory = (unsigned char *)Mem_Alloc(cls.permanentmempool, cls.qw_downloadmemorymaxsize);
 		if (old)
@@ -839,14 +865,17 @@ static void QW_CL_ParseModelList(void)
 	char *str;
 	char vabuf[1024];
 
+	if (cl_message.badread || nummodels < 0 || nummodels >= MAX_MODELS)
+		Host_Error(NULL, "CL_ParseServerMessage: bad modellist start (%i)", nummodels);
+
 	// parse model precache list
 	for (;;)
 	{
 		str = MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring));
-		if (!str[0])
+		if (cl_message.badread || !str[0])
 			break;
 		nummodels++;
-		if (nummodels==MAX_MODELS)
+		if (nummodels >= MAX_MODELS)
 			Host_Error(NULL, "Server sent too many model precaches");
 		if (strlen(str) >= MAX_QPATH)
 			Host_Error(NULL, "Server sent a precache name of %i characters (max %i)", (int)strlen(str), MAX_QPATH - 1);
@@ -854,6 +883,8 @@ static void QW_CL_ParseModelList(void)
 	}
 
 	n = MSG_ReadByte(&cl_message);
+	if (cl_message.badread)
+		Host_Error(NULL, "CL_ParseServerMessage: corrupt modellist");
 	if (n)
 	{
 		MSG_WriteByte(&cls.netcon->message, qw_clc_stringcmd);
@@ -874,14 +905,17 @@ static void QW_CL_ParseSoundList(void)
 	char *str;
 	char vabuf[1024];
 
+	if (cl_message.badread || numsounds < 0 || numsounds >= MAX_SOUNDS)
+		Host_Error(NULL, "CL_ParseServerMessage: bad soundlist start (%i)", numsounds);
+
 	// parse sound precache list
 	for (;;)
 	{
 		str = MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring));
-		if (!str[0])
+		if (cl_message.badread || !str[0])
 			break;
 		numsounds++;
-		if (numsounds==MAX_SOUNDS)
+		if (numsounds >= MAX_SOUNDS)
 			Host_Error(NULL, "Server sent too many sound precaches");
 		if (strlen(str) >= MAX_QPATH)
 			Host_Error(NULL, "Server sent a precache name of %i characters (max %i)", (int)strlen(str), MAX_QPATH - 1);
@@ -889,6 +923,8 @@ static void QW_CL_ParseSoundList(void)
 	}
 
 	n = MSG_ReadByte(&cl_message);
+	if (cl_message.badread)
+		Host_Error(NULL, "CL_ParseServerMessage: corrupt soundlist");
 
 	if (n)
 	{
@@ -990,6 +1026,8 @@ static void QW_CL_ProcessUserInfo(int slot)
 {
 	int topcolor, bottomcolor;
 	char temp[2048];
+	if (slot < 0 || slot >= cl.maxclients || !cl.scores)
+		return;
 	InfoString_GetValue(cl.scores[slot].qw_userinfo, "name", cl.scores[slot].name, sizeof(cl.scores[slot].name));
 	InfoString_GetValue(cl.scores[slot].qw_userinfo, "topcolor", temp, sizeof(temp));topcolor = atoi(temp);
 	InfoString_GetValue(cl.scores[slot].qw_userinfo, "bottomcolor", temp, sizeof(temp));bottomcolor = atoi(temp);
@@ -1007,11 +1045,14 @@ static void QW_CL_UpdateUserInfo(void)
 {
 	int slot;
 	slot = MSG_ReadByte(&cl_message);
-	if (slot >= cl.maxclients)
+	if (cl_message.badread || slot < 0 || slot >= cl.maxclients || !cl.scores)
 	{
-		Con_Printf("svc_updateuserinfo >= cl.maxclients\n");
-		MSG_ReadLong(&cl_message);
-		MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring));
+		Con_Printf("svc_updateuserinfo: invalid slot %i (maxclients %i)\n", slot, cl.maxclients);
+		if (!cl_message.badread)
+		{
+			MSG_ReadLong(&cl_message);
+			MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring));
+		}
 		return;
 	}
 	cl.scores[slot].qw_userid = MSG_ReadLong(&cl_message);
@@ -1028,9 +1069,9 @@ static void QW_CL_SetInfo(void)
 	slot = MSG_ReadByte(&cl_message);
 	strlcpy(key, MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring)), sizeof(key));
 	strlcpy(value, MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring)), sizeof(value));
-	if (slot >= cl.maxclients)
+	if (cl_message.badread || slot < 0 || slot >= cl.maxclients || !cl.scores)
 	{
-		Con_Printf("svc_setinfo >= cl.maxclients\n");
+		Con_Printf("svc_setinfo: invalid slot %i (maxclients %i)\n", slot, cl.maxclients);
 		return;
 	}
 	InfoString_SetValue(cl.scores[slot].qw_userinfo, sizeof(cl.scores[slot].qw_userinfo), key, value);
@@ -3640,29 +3681,29 @@ void CL_ParseServerMessage(void)
 
 			case qw_svc_updatefrags:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
-					Host_Error(NULL, "CL_ParseServerMessage: svc_updatefrags >= cl.maxclients");
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
+					Host_Error(NULL, "CL_ParseServerMessage: svc_updatefrags invalid slot %i", i);
 				cl.scores[i].frags = (signed short) MSG_ReadShort(&cl_message);
 				break;
 
 			case qw_svc_updateping:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
-					Host_Error(NULL, "CL_ParseServerMessage: svc_updateping >= cl.maxclients");
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
+					Host_Error(NULL, "CL_ParseServerMessage: svc_updateping invalid slot %i", i);
 				cl.scores[i].qw_ping = MSG_ReadShort(&cl_message);
 				break;
 
 			case qw_svc_updatepl:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
-					Host_Error(NULL, "CL_ParseServerMessage: svc_updatepl >= cl.maxclients");
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
+					Host_Error(NULL, "CL_ParseServerMessage: svc_updatepl invalid slot %i", i);
 				cl.scores[i].qw_packetloss = MSG_ReadByte(&cl_message);
 				break;
 
 			case qw_svc_updateentertime:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
-					Host_Error(NULL, "CL_ParseServerMessage: svc_updateentertime >= cl.maxclients");
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
+					Host_Error(NULL, "CL_ParseServerMessage: svc_updateentertime invalid slot %i", i);
 				// seconds ago
 				cl.scores[i].qw_entertime = cl.time - MSG_ReadFloat(&cl_message);
 				break;
@@ -3778,8 +3819,9 @@ void CL_ParseServerMessage(void)
 				if (!qwplayerupdatereceived)
 				{
 					qwplayerupdatereceived = true;
-					for (i = 1;i < cl.maxclients;i++)
-						cl.entities_active[i] = false;
+					if (cl.entities_active)
+						for (i = 1;i <= cl.maxclients && i < cl.max_entities;i++)
+							cl.entities_active[i] = false;
 				}
 				EntityStateQW_ReadPlayerUpdate();
 				break;
@@ -3846,10 +3888,10 @@ void CL_ParseServerMessage(void)
 			}
 		}
 
-		if (qwplayerupdatereceived)
+		if (qwplayerupdatereceived && cl.entities_active && cl.entities)
 		{
 			// fully kill any player entities that were not updated this frame
-			for (i = 1;i <= cl.maxclients;i++)
+			for (i = 1;i <= cl.maxclients && i < cl.max_entities;i++)
 				if (!cl.entities_active[i])
 					cl.entities[i].state_current.active = false;
 		}
@@ -4093,7 +4135,7 @@ void CL_ParseServerMessage(void)
 
 			case svc_updatename:
 				i = MSG_ReadByte(&cl_message);
-				if (i < 0 || i >= cl.maxclients)
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatename >= cl.maxclients");
 				strlcpy (cl.scores[i].name, MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring)), sizeof (cl.scores[i].name));
 				DP_Discord_SetStatus("", "", "");
@@ -4101,14 +4143,14 @@ void CL_ParseServerMessage(void)
 
 			case svc_updatefrags:
 				i = MSG_ReadByte(&cl_message);
-				if (i < 0 || i >= cl.maxclients)
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatefrags >= cl.maxclients");
 				cl.scores[i].frags = (signed short) MSG_ReadShort(&cl_message);
 				break;
 
 			case svc_updatecolors:
 				i = MSG_ReadByte(&cl_message);
-				if (i < 0 || i >= cl.maxclients)
+				if (cl_message.badread || i < 0 || i >= cl.maxclients || !cl.scores)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatecolors >= cl.maxclients");
 				cl.scores[i].colors = MSG_ReadByte(&cl_message);
 				break;
