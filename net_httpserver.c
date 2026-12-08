@@ -46,7 +46,7 @@ static enum MHD_Result Net_HttpServer_Request(void *cls, struct MHD_Connection *
 		return MHD_NO;
 
 	pk3_len = strlen(pk3);
-	if (pk3_len < 4)
+	if (pk3_len < 4 || pk3_len >= MAX_QPATH - 9 || FS_CheckNastyPath(pk3, false))
 		return MHD_NO;
 
 	if (strcasecmp(&pk3[pk3_len - 4], ".pk3"))
@@ -54,8 +54,8 @@ static enum MHD_Result Net_HttpServer_Request(void *cls, struct MHD_Connection *
 
 	pk3_file = FS_OpenVirtualFile(pk3, false);
 	if (!pk3_file) {
-		char dlcache_pk3[pk3_len + 9];
-		sprintf(dlcache_pk3, "dlcache/%s", pk3);
+		char dlcache_pk3[MAX_QPATH];
+		dpsnprintf(dlcache_pk3, sizeof(dlcache_pk3), "dlcache/%s", pk3);
 		pk3_file = FS_OpenVirtualFile(dlcache_pk3, false);
 	}
 	if (!pk3_file)

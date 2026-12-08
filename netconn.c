@@ -3443,7 +3443,7 @@ static int NetConn_ServerParsePacket(lhnetsocket_t *mysocket, unsigned char *dat
 		return true;
 	}
 	#endif
-	else if (host_client && data[0] == 'F')
+	else if (host_client && length >= 2 && data[0] == 'F')
 	{
 		Net_File_Server_Packet(host_client, &data[1], length - 1);
 		return true;

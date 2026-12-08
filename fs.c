@@ -436,9 +436,10 @@ static qboolean PK3_GetEndOfCentralDir (const char *packfile, filedesc_t packhan
 	Mem_Free (buffer);
 
 	if (
-			eocd->cdir_size > filesize ||
-			eocd->cdir_offset >= filesize ||
-			eocd->cdir_offset + eocd->cdir_size > filesize
+			eocd->prepended_garbage < 0 ||
+			(fs_offset_t)eocd->cdir_size > filesize ||
+			(fs_offset_t)eocd->cdir_offset >= filesize ||
+			(fs_offset_t)eocd->cdir_offset + (fs_offset_t)eocd->cdir_size > filesize
 	   )
 	{
 		// Obviously invalid central directory.
@@ -500,7 +501,7 @@ static int PK3_BuildFileList (pack_t *pack, const pk3_endOfCentralDir_t *eocd)
 			return -1;
 		}
 
-		namesize = BuffLittleShort (&ptr[28]);	// filename length
+		namesize = (unsigned short)BuffLittleShort (&ptr[28]);	// filename length
 
 		// Check encryption, compression, and attributes
 		// 1st uint8  : general purpose bit flag
@@ -517,23 +518,23 @@ static int PK3_BuildFileList (pack_t *pack, const pk3_endOfCentralDir_t *eocd)
 		if ((ptr[8] & 0x21) == 0 && (ptr[38] & 0x18) == 0)
 		{
 			// Still enough bytes for the name?
-			if (namesize < 0 || remaining < namesize)
+			if (remaining < namesize)
 			{
 				Mem_Free (central_dir);
 				return -1;
 			}
 
 			// WinZip doesn't use the "directory" attribute, so we need to check the name directly
-			if (ptr[ZIP_CDIR_CHUNK_BASE_SIZE + namesize - 1] != '/')
+			if (namesize > 0 && ptr[ZIP_CDIR_CHUNK_BASE_SIZE + namesize - 1] != '/')
 			{
 				char filename [MAX_QPATH];
-				fs_offset_t offset, packsize, realsize;
+				fs_offset_t copysize, offset, packsize, realsize;
 				int flags;
 
 				// Extract the name (strip it if necessary)
-				namesize = min(namesize, (int)sizeof (filename) - 1);
-				memcpy (filename, &ptr[ZIP_CDIR_CHUNK_BASE_SIZE], namesize);
-				filename[namesize] = '\0';
+				copysize = min(namesize, (fs_offset_t)sizeof (filename) - 1);
+				memcpy (filename, &ptr[ZIP_CDIR_CHUNK_BASE_SIZE], copysize);
+				filename[copysize] = '\0';
 
 				if (BuffLittleShort (&ptr[10]))
 					flags = PACKFILE_FLAG_DEFLATED;
@@ -561,7 +562,12 @@ static int PK3_BuildFileList (pack_t *pack, const pk3_endOfCentralDir_t *eocd)
 		// Skip the name, additionnal field, and comment
 		// 1er uint16 : extra field length
 		// 2eme uint16 : file comment length
-		count = namesize + BuffLittleShort (&ptr[30]) + BuffLittleShort (&ptr[32]);
+		count = namesize + (unsigned short)BuffLittleShort (&ptr[30]) + (unsigned short)BuffLittleShort (&ptr[32]);
+		if (remaining < count)
+		{
+			Mem_Free (central_dir);
+			return -1;
+		}
 		ptr += ZIP_CDIR_CHUNK_BASE_SIZE + count;
 		remaining -= count;
 	}
@@ -674,7 +680,7 @@ static qboolean PK3_GetTrueFileOffset (packfile_t *pfile, pack_t *pack)
 	}
 
 	// Skip name and extra field
-	pfile->offset += BuffLittleShort (&buffer[26]) + BuffLittleShort (&buffer[28]) + ZIP_LOCAL_CHUNK_BASE_SIZE;
+	pfile->offset += (unsigned short)BuffLittleShort (&buffer[26]) + (unsigned short)BuffLittleShort (&buffer[28]) + ZIP_LOCAL_CHUNK_BASE_SIZE;
 
 	pfile->flags |= PACKFILE_FLAG_TRUEOFFS;
 	return true;
@@ -2367,6 +2373,7 @@ static qfile_t *FS_OpenPackedFile (pack_t* pack, int pack_ind)
 		{
 			Con_Printf ("FS_OpenPackedFile: inflate init error (file: %s)\n", pfile->name);
 			FILEDESC_CLOSE(dup_handle);
+			Mem_Free(ztk);
 			Mem_Free(file);
 			return NULL;
 		}

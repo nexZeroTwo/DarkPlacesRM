@@ -44,34 +44,43 @@ enum {
 void Net_File_Client_Packet(unsigned char *packet, unsigned int size)
 {
 	unsigned int i;
-	if (dl_status == NET_FILE_DOWNLOAD_BEGIN && packet[0] == 'R' && size > 6 && size <= 262) //request answer
+	if (size < 1)
+		return;
+	if (dl_status == NET_FILE_DOWNLOAD_BEGIN && packet[0] == 'R' && size > 6 && size < 6 + NET_FILE_NAME_SIZE) //request answer
 	{
 		char filename[NET_FILE_NAME_SIZE];
 		char filename_dlcache[NET_FILE_NAME_SIZE + 8];
 		unsigned char id;
 		unsigned int chunks_count;
 		id = packet[1];
-		chunks_count = (packet[2] << 24) + (packet[3] << 16) + (packet[4] << 8) + packet[5];
+		chunks_count = ((unsigned int)packet[2] << 24) | ((unsigned int)packet[3] << 16) | ((unsigned int)packet[4] << 8) | (unsigned int)packet[5];
 		if (chunks_count == 0) return;
 		memcpy(filename, &packet[6], size - 6);
 		filename[size - 6] = '\0';
-		if (strcmp(dl_filename, filename))
+		if (FS_CheckNastyPath(filename, false) || strcmp(dl_filename, filename))
 		{
 			Con_Printf("Net_File_Client_Packet: wrong file name: expected: %s, got: %s\n", dl_filename, filename);
+			return;
+		}
+		dpsnprintf(filename_dlcache, sizeof(filename_dlcache), "dlcache/%s", filename);
+		dl_file = FS_OpenRealFile(filename_dlcache, "wb", false);
+		if (!dl_file)
+		{
+			Con_Printf("Net_File_Client_Packet: failed to open %s for writing\n", filename_dlcache);
+			Net_File_Client_Stop();
 			return;
 		}
 		dl_status = NET_FILE_DOWNLOAD_ACTIVE;
 		dl_id = id;
 		dl_chunks = chunks_count;
-		dpsnprintf(filename_dlcache, sizeof(filename_dlcache), "dlcache/%s", filename);
-		dl_file = FS_OpenRealFile(filename_dlcache, "wb", false);
 	}
 	else if (packet[0] == 'C') //Chunk
 	{
 		unsigned int chunk_pos;
-		long int file_pos;
-		int chunk_size = size - 6;
-		if (dl_status != NET_FILE_DOWNLOAD_ACTIVE) return;
+		fs_offset_t file_pos;
+		int chunk_size;
+		if (dl_status != NET_FILE_DOWNLOAD_ACTIVE || !dl_file || size <= 6) return;
+		chunk_size = (int)(size - 6);
 		if (chunk_size > NET_FILE_CHUNK_SIZE)
 		{
 			Con_Printf("Net_File_Client_Packet: chunk size too big\n");
@@ -82,7 +91,7 @@ void Net_File_Client_Packet(unsigned char *packet, unsigned int size)
 			Con_Printf("Net_File_Client_Packet: wrong id\n");
 			return;
 		}
-		chunk_pos = (packet[2] << 24) + (packet[3] << 16) + (packet[4] << 8) + packet[5];
+		chunk_pos = ((unsigned int)packet[2] << 24) | ((unsigned int)packet[3] << 16) | ((unsigned int)packet[4] << 8) | (unsigned int)packet[5];
 		if (chunk_pos + 1 < dl_chunks && chunk_size != NET_FILE_CHUNK_SIZE)
 		{
 			Con_Printf("Net_File_Client_Packet: wrong chunk size\n");
@@ -93,7 +102,7 @@ void Net_File_Client_Packet(unsigned char *packet, unsigned int size)
 			Con_Printf("Net_File_Client_Packet: wrong chunk position\n");
 			return;
 		}
-		file_pos = chunk_pos * NET_FILE_CHUNK_SIZE;
+		file_pos = (fs_offset_t)chunk_pos * NET_FILE_CHUNK_SIZE;
 		for (i = 0; i < dl_requested_count; i++)
 		{
 			if (dl_requested[i].pos == chunk_pos)
@@ -109,7 +118,7 @@ void Net_File_Client_Packet(unsigned char *packet, unsigned int size)
 
 		if (FS_Tell(dl_file) != file_pos)
 		{
-			Con_Printf("seek to %li failed\n", file_pos);
+			Con_Printf("seek to %lli failed\n", (long long)file_pos);
 			return;
 		}
 		if (FS_Write(dl_file, &packet[6], chunk_size) != chunk_size)
@@ -248,7 +257,7 @@ void Net_File_Client_Frame(void)
 				dl_requested_max++;
 				continue;
 			}
-			for (i = 0; i < NET_FILE_CLIENT_REQUESTS_COUNT; i++)
+			for (i = 0; i < (int)dl_requested_count; i++)
 			{
 				if (dl_requested[i].time + 0.5 < realtime)
 					Net_File_Client_Request_Chunk(&dl_requested[i]);
@@ -285,7 +294,6 @@ void Net_File_Client_Stop(void)
 	{
 		FS_Close(dl_file);
 		dl_file = NULL;
-		unlink(dl_filename);
 	}
 	dl_status = NET_FILE_DOWNLOAD_FINISHED;
 	dl_success = false;

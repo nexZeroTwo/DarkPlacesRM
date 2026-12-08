@@ -1525,6 +1525,9 @@ static void CL_ParseDownload(void)
 		}
 	}
 
+	if (size < 0 || size > (int)sizeof(data))
+		Host_Error(NULL, "corrupt download message\n");
+
 	MSG_ReadBytes(&cl_message, size, data);
 
 	if (!cls.qw_downloadname[0])
@@ -1534,7 +1537,7 @@ static void CL_ParseDownload(void)
 		return;
 	}
 
-	if (start + size > cls.qw_downloadmemorymaxsize)
+	if (start < 0 || start > cls.qw_downloadmemorymaxsize || size > cls.qw_downloadmemorymaxsize - start)
 		Host_Error(NULL, "corrupt download message\n");
 
 	// only advance cursize if the data is at the expected position
@@ -3616,7 +3619,7 @@ void CL_ParseServerMessage(void)
 
 			case qw_svc_lightstyle:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.max_lightstyle)
+				if (i < 0 || i >= cl.max_lightstyle)
 				{
 					Con_Printf ("svc_lightstyle >= MAX_LIGHTSTYLES");
 					break;
@@ -4030,7 +4033,7 @@ void CL_ParseServerMessage(void)
 
 			case svc_lightstyle:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.max_lightstyle)
+				if (i < 0 || i >= cl.max_lightstyle)
 				{
 					Con_Printf ("svc_lightstyle >= MAX_LIGHTSTYLES");
 					break;
@@ -4090,7 +4093,7 @@ void CL_ParseServerMessage(void)
 
 			case svc_updatename:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
+				if (i < 0 || i >= cl.maxclients)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatename >= cl.maxclients");
 				strlcpy (cl.scores[i].name, MSG_ReadString(&cl_message, cl_readstring, sizeof(cl_readstring)), sizeof (cl.scores[i].name));
 				DP_Discord_SetStatus("", "", "");
@@ -4098,14 +4101,14 @@ void CL_ParseServerMessage(void)
 
 			case svc_updatefrags:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
+				if (i < 0 || i >= cl.maxclients)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatefrags >= cl.maxclients");
 				cl.scores[i].frags = (signed short) MSG_ReadShort(&cl_message);
 				break;
 
 			case svc_updatecolors:
 				i = MSG_ReadByte(&cl_message);
-				if (i >= cl.maxclients)
+				if (i < 0 || i >= cl.maxclients)
 					Host_Error(NULL, "CL_ParseServerMessage: svc_updatecolors >= cl.maxclients");
 				cl.scores[i].colors = MSG_ReadByte(&cl_message);
 				break;

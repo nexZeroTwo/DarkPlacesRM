@@ -487,13 +487,12 @@
             HANDLE_OPCODE(OP_STOREP_FLD):       // integers
             HANDLE_OPCODE(OP_STOREP_S):
             HANDLE_OPCODE(OP_STOREP_FNC):       // pointers
-                if((prvm_uint_t)OPB->_int > cached_entityfieldsarea) {
-                    prvm_int_t idx = OPB->_int - cached_entityfieldsarea;
-                    prvm_int_t maxglobs = prog->numglobaldefs * 3;
+                if(OPB->_int > (prvm_int_t)cached_entityfieldsarea) {
+                    prvm_uint_t idx = (prvm_uint_t)OPB->_int - cached_entityfieldsarea;
 
-                    if(idx >= maxglobs) {
+                    if(idx >= (prvm_uint_t)prog->numglobals) {
                         PRE_ERROR();
-                        Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, idx, maxglobs, st->op);
+                        Host_Error(prog, "%s attempted to write to an invalid indexed global %u (max %i) (op %i)", prog->name, (unsigned int)idx, prog->numglobals, st->op);
                         goto cleanup;
                     }
 
@@ -521,13 +520,12 @@
                 DISPATCH_OPCODE();
 
             HANDLE_OPCODE(OP_STOREP_V):
-                if((prvm_uint_t)OPB->_int > cached_entityfieldsarea) {
-                    prvm_int_t idx = OPB->_int - cached_entityfieldsarea;
-                    prvm_int_t maxglobs = prog->numglobaldefs * 3;
+                if(OPB->_int > (prvm_int_t)cached_entityfieldsarea) {
+                    prvm_uint_t idx = (prvm_uint_t)OPB->_int - cached_entityfieldsarea;
 
-                    if(idx >= maxglobs) {
+                    if(prog->numglobals < 3 || idx > (prvm_uint_t)(prog->numglobals - 3)) {
                         PRE_ERROR();
-                        Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, idx, maxglobs, st->op);
+                        Host_Error(prog, "%s attempted to write to an invalid indexed global %u (max %i) (op %i)", prog->name, (unsigned int)idx, prog->numglobals, st->op);
                         goto cleanup;
                     }
 
@@ -1060,12 +1058,11 @@
             HANDLE_OPCODE(OP_GSTOREP_FLD):
             HANDLE_OPCODE(OP_GSTOREP_S):
             HANDLE_OPCODE(OP_GSTOREP_FNC): {
-                prvm_int_t idx = OPB->_int - prog->entityfieldsarea;
-                prvm_int_t maxidx = prog->numglobaldefs * 3;
+                prvm_uint_t idx;
 
-                if(idx < 0 || idx >= maxidx) {
+                if(OPB->_int < (prvm_int_t)prog->entityfieldsarea || (idx = (prvm_uint_t)OPB->_int - (prvm_uint_t)prog->entityfieldsarea) >= (prvm_uint_t)prog->numglobals) {
                     PRE_ERROR();
-                    Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, idx, maxidx, st->op);
+                    Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, OPB->_int - prog->entityfieldsarea, prog->numglobals, st->op);
                     goto cleanup;
                 }
 
@@ -1075,12 +1072,11 @@
             }
 
             HANDLE_OPCODE(OP_GSTOREP_V): {
-                prvm_int_t idx = OPB->_int - prog->entityfieldsarea;
-                prvm_int_t maxidx = prog->numglobaldefs * 3;
+                prvm_uint_t idx;
 
-                if(idx < 0 || idx + 2 >= maxidx) {
+                if(OPB->_int < (prvm_int_t)prog->entityfieldsarea || prog->numglobals < 3 || (idx = (prvm_uint_t)OPB->_int - (prvm_uint_t)prog->entityfieldsarea) > (prvm_uint_t)(prog->numglobals - 3)) {
                     PRE_ERROR();
-                    Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, idx, maxidx, st->op);
+                    Host_Error(prog, "%s attempted to write to an invalid indexed global %i (max %i) (op %i)", prog->name, OPB->_int - prog->entityfieldsarea, prog->numglobals, st->op);
                     goto cleanup;
                 }
 
@@ -1096,29 +1092,43 @@
             HANDLE_OPCODE(OP_FETCH_GBL_E):
             HANDLE_OPCODE(OP_FETCH_GBL_FNC): {
                 prvm_int_t idx = (prvm_int_t)OPB->_float;
-                prvm_int_t maxidx = prog->globals.ip[st->operand[0] - 1];
+                prvm_uint_t base = (prvm_uint_t)st->operand[0];
+                prvm_int_t maxidx;
 
-                if(idx < 0 || idx > maxidx) {
+                if(base == 0 || base >= (prvm_uint_t)prog->numglobals) {
+                    PRE_ERROR();
+                    Host_Error(prog, "%s array base out of bounds (%u, max %i)", prog->name, (unsigned int)base, prog->numglobals);
+                    goto cleanup;
+                }
+                maxidx = prog->globals.ip[base - 1];
+                if(idx < 0 || idx > maxidx || (prvm_uint_t)idx >= (prvm_uint_t)prog->numglobals - base) {
                     PRE_ERROR();
                     Host_Error(prog, "%s array index out of bounds (index %i, max %i)", prog->name, idx, maxidx);
                     goto cleanup;
                 }
 
-                OPC->_int = prog->globals.ip[st->operand[0] + idx];
+                OPC->_int = prog->globals.ip[base + (prvm_uint_t)idx];
                 DISPATCH_OPCODE();
             }
 
             HANDLE_OPCODE(OP_FETCH_GBL_V): {
                 prvm_int_t idx = (prvm_int_t)OPB->_float;
-                prvm_int_t maxidx = prog->globals.ip[st->operand[0] - 1];
+                prvm_uint_t base = (prvm_uint_t)st->operand[0];
+                prvm_int_t maxidx;
 
-                if(idx < 0 || idx > maxidx) {
+                if(base == 0 || prog->numglobals < 3 || base > (prvm_uint_t)(prog->numglobals - 3)) {
+                    PRE_ERROR();
+                    Host_Error(prog, "%s array base out of bounds (%u, max %i)", prog->name, (unsigned int)base, prog->numglobals);
+                    goto cleanup;
+                }
+                maxidx = prog->globals.ip[base - 1];
+                if(idx < 0 || idx > maxidx || (prvm_uint_t)idx > ((prvm_uint_t)prog->numglobals - 3 - base) / 3) {
                     PRE_ERROR();
                     Host_Error(prog, "%s array index out of bounds (index %i, max %i)", prog->name, idx, maxidx);
                     goto cleanup;
                 }
 
-                ptr = (prvm_eval_t*)(prog->globals.ip + st->operand[0] + 3 * idx);
+                ptr = (prvm_eval_t*)(prog->globals.ip + base + 3 * (prvm_uint_t)idx);
                 OPC->ivector[0] = ptr->ivector[0];
                 OPC->ivector[1] = ptr->ivector[1];
                 OPC->ivector[2] = ptr->ivector[2];
