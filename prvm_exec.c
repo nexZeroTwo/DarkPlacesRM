@@ -736,6 +736,8 @@ static int PRVM_EnterFunction (prvm_prog_t *prog, mfunction_t *f)
 
 	if (!f)
 		Host_Error(prog, "PRVM_EnterFunction: NULL function in %s", prog->name);
+	if (f->first_statement < 0 || f->first_statement >= prog->numstatements)
+		Host_Error(prog, "PRVM_EnterFunction: invalid function %s (first_statement %d) in %s", PRVM_GetString(prog, f->s_name), f->first_statement, prog->name);
 
 	prog->stack[prog->depth].s = prog->xstatement;
 	prog->stack[prog->depth].f = prog->xfunction;
