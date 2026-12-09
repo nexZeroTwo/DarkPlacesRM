@@ -47,6 +47,15 @@ cvar_t sv_voip_echo = {0, "sv_voip_echo", "0", "Echo mode for VOIP, for testing 
 cvar_t sv_voip_force = {0, "sv_voip_force", "0", "Force VOIP between players, even if QC didn't want it"};
 #endif
 static cvar_t sv_heartbeatperiod = {CVAR_SAVE, "sv_heartbeatperiod", "120", "how often to send heartbeat in seconds (only used if sv_public is 1)"};
+// RocketMinsta: space-separated list of gamenames to advertise in rotation (one
+// per heartbeat) so a single server shows up in several game browsers at once
+// (e.g. "Nexuiz Xonotic" to appear in both Rexuiz/Nexuiz and Xonotic lists).
+// Empty = advertise the engine's normal gamenetworkfiltername. NOTE: each name
+// is refreshed every (number_of_names * sv_heartbeatperiod) seconds, which must
+// stay below the master's ~300s server timeout, so keep sv_heartbeatperiod low
+// enough for the number of names you list (e.g. 2 names at 120s = 240s, OK).
+static cvar_t sv_gamenames = {CVAR_SAVE, "sv_gamenames", "", "space-separated gamenames to advertise in rotation so one server appears in multiple game browsers (e.g. \"Nexuiz Xonotic\"); empty uses the normal gamename"};
+static unsigned int sv_gamename_rotation = 0;
 extern cvar_t sv_status_privacy;
 
 static cvar_t sv_masters [] =
@@ -2601,6 +2610,52 @@ static void NetConn_BuildChallengeString(char *buffer, int bufferlength)
 	buffer[i] = 0;
 }
 
+/// RocketMinsta: the gamename to advertise right now. With sv_gamenames set to a
+/// space-separated list, returns the current entry in the rotation (advanced once
+/// per heartbeat in NetConn_Heartbeat) so the server registers under each name over
+/// successive heartbeats. Empty list => the engine's normal network filter name.
+static const char *NetConn_AdvertisedGameName(void)
+{
+	static char namebuf[64];
+	const char *list = sv_gamenames.string;
+	const char *s, *start;
+	unsigned int count = 0, pick, idx;
+
+	if (!list || !list[0])
+		return gamenetworkfiltername;
+
+	// count space-separated tokens
+	for (s = list; *s; )
+	{
+		while (*s == ' ') s++;
+		if (!*s) break;
+		count++;
+		while (*s && *s != ' ') s++;
+	}
+	if (count == 0)
+		return gamenetworkfiltername;
+
+	pick = sv_gamename_rotation % count;
+
+	// copy the pick-th token into namebuf
+	for (s = list, idx = 0; *s; idx++)
+	{
+		while (*s == ' ') s++;
+		if (!*s) break;
+		start = s;
+		while (*s && *s != ' ') s++;
+		if (idx == pick)
+		{
+			size_t len = (size_t)(s - start);
+			if (len >= sizeof(namebuf)) len = sizeof(namebuf) - 1;
+			memcpy(namebuf, start, len);
+			namebuf[len] = 0;
+			return namebuf;
+		}
+	}
+	return gamenetworkfiltername;
+}
+
 /// (div0) build the full response only if possible; better a getinfo response than no response at all if getstatus won't fit
 static qboolean NetConn_BuildStatusResponse(const char* challenge, char* out_msg, size_t out_size, qboolean fullstatus)
 {
@@ -2648,7 +2703,7 @@ static qboolean NetConn_BuildStatusResponse(const char* challenge, char* out_msg
 						"%s%s"
 						"%s",
 						fullstatus ? "statusResponse" : "infoResponse",
-						gamenetworkfiltername, com_modname, gameversion.integer, svs.maxclients,
+						NetConn_AdvertisedGameName(), com_modname, gameversion.integer, svs.maxclients,
 						nb_clients, nb_bots, sv.worldbasename, hostname.string, NET_PROTOCOL_VERSION,
 						*qcstatus ? "\\qcstatus\\" : "", qcstatus,
 						challenge ? "\\challenge\\" : "", challenge ? challenge : "",
@@ -4081,6 +4136,9 @@ void NetConn_Heartbeat(int priority)
 	if (sv.active && sv_public.integer > 0 && svs.maxclients >= 2 && (priority > 1 || realtime > nextheartbeattime))
 	{
 		nextheartbeattime = realtime + sv_heartbeatperiod.value;
+		// RocketMinsta: advance the gamename rotation once per heartbeat so the
+		// server re-registers under the next advertised name (see sv_gamenames).
+		sv_gamename_rotation++;
 		Cvar_LockThreadMutex();
 		for (masternum = 0;sv_masters[masternum].name;masternum++)
 			if (sv_masters[masternum].string && sv_masters[masternum].string[0] && LHNETADDRESS_FromString(&masteraddress, sv_masters[masternum].string, DPMASTER_PORT) && (mysocket = NetConn_ChooseServerSocketForAddress(&masteraddress)))
@@ -4213,6 +4271,7 @@ void NetConn_Init(void)
 	Cvar_RegisterVariable(&sv_voip);
 	#endif
 	Cvar_RegisterVariable(&sv_heartbeatperiod);
+	Cvar_RegisterVariable(&sv_gamenames);
 	for (i = 0;sv_masters[i].name;i++)
 		Cvar_RegisterVariable(&sv_masters[i]);
 	Cvar_RegisterVariable(&gameversion);
