@@ -1134,7 +1134,9 @@ void SV_ConnectClient (int clientnum, netconn_t *netconnection)
 	}
 
 	strlcpy(client->name, "unconnected", sizeof(client->name));
-	strlcpy(client->old_name, "unconnected", sizeof(client->old_name));
+	// no previous name yet: the first name a client gets is not a rename
+	// (bots are "begun" from the start, so begun alone does not tell)
+	client->old_name[0] = 0;
 	client->prespawned = false;
 	client->spawned = false;
 	client->begun = false;
@@ -2541,7 +2543,7 @@ static void SV_UpdateToReliableMessages (void)
 		PRVM_serveredictstring(host_client->edict, netname) = PRVM_SetEngineString(prog, host_client->name);
 		if (strcmp(host_client->old_name, host_client->name))
 		{
-			if (host_client->begun)
+			if (host_client->begun && host_client->old_name[0])
 				SV_BroadcastPrintf("%s ^7changed name to %s\n", host_client->old_name, host_client->name);
 			strlcpy(host_client->old_name, host_client->name, sizeof(host_client->old_name));
 			// send notification to all clients
